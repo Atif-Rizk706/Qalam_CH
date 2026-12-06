@@ -6,13 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\ArticleResource;
 use App\Models\Article;
 use App\Traits\ApiResponse;
+use App\Traits\FileUpload;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class ArticleController extends Controller
 {
-    use ApiResponse;
+    use ApiResponse, FileUpload;
 
     public function index(Request $request)
     {
@@ -60,9 +61,14 @@ class ArticleController extends Controller
 
     public function store(Request $request)
     {
+        // Auto-generate slug if not provided
+        if (empty($request->slug) && $request->filled('title')) {
+            $request->merge(['slug' => 'article-' . time() . '-' . Str::random(6)]);
+        }
+
         $validated = $request->validate([
             'title' => 'required|string|max:255',
-            'slug' => 'nullable|string|unique:articles,slug|max:255',
+            'slug' => 'required|string|unique:articles,slug|max:255',
             'short_description' => 'nullable|string|max:500',
             'body' => 'required|string', // نص المقالة
             'excerpt' => 'nullable|string|max:1000',
@@ -71,24 +77,41 @@ class ArticleController extends Controller
             'read_time' => 'nullable|integer|min:1',
             'is_published' => 'nullable|boolean',
             'published_at' => 'nullable|date',
-            'cover_image' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:5120',
+            'cover_image' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:5120',
+            'cover_image_path' => 'nullable|string',
         ]);
-
-        // Auto-generate slug if not provided
-        $validated['slug'] = $validated['slug'] ?? Str::slug($validated['title']) . '-' . Str::random(5);
-
-        // Handle cover image upload
-        if ($request->hasFile('cover_image')) {
-            $validated['cover_image_path'] = $request->file('cover_image')->store('articles/covers', 'public');
-        }
-        unset($validated['cover_image']);
 
         // Set published_at if publishing now
         if (!empty($validated['is_published']) && empty($validated['published_at'])) {
             $validated['published_at'] = now();
         }
 
-        $article = Article::create($validated);
+        unset($validated['cover_image']);
+        $uploadedPaths = [];
+
+        try {
+            if ($request->hasFile('cover_image')) {
+                $this->ensureEnoughStorage($request->file('cover_image')->getSize());
+                $path = $this->uploadFile($request->file('cover_image'), 'covers');
+                $validated['cover_image_path'] = $path;
+                $uploadedPaths[] = $path;
+            }
+
+            $article = Article::create($validated);
+        } catch (\RuntimeException $e) {
+            foreach ($uploadedPaths as $p) {
+                $this->deleteFile($p);
+            }
+
+            return response()->json(['message' => $e->getMessage()], 507);
+        } catch (\Throwable $e) {
+            foreach ($uploadedPaths as $p) {
+                $this->deleteFile($p);
+            }
+
+            throw $e;
+        }
+
         $article->load(['author', 'type']);
 
         return $this->successResponse(new ArticleResource($article), 'Article created successfully', 201);
@@ -109,24 +132,50 @@ class ArticleController extends Controller
             'read_time' => 'nullable|integer|min:1',
             'is_published' => 'nullable|boolean',
             'published_at' => 'nullable|date',
-            'cover_image' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:5120',
+            'cover_image' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:5120',
+            'cover_image_path' => 'nullable|string',
         ]);
-
-        // Handle cover image upload (replace old one)
-        if ($request->hasFile('cover_image')) {
-            if ($article->cover_image_path) {
-                Storage::disk('public')->delete($article->cover_image_path);
-            }
-            $validated['cover_image_path'] = $request->file('cover_image')->store('articles/covers', 'public');
-        }
-        unset($validated['cover_image']);
 
         // Set published_at if publishing for the first time
         if (!empty($validated['is_published']) && !$article->published_at) {
             $validated['published_at'] = now();
         }
 
-        $article->update($validated);
+        unset($validated['cover_image']);
+        $newPaths = [];
+        $oldPaths = [];
+
+        try {
+            if ($request->hasFile('cover_image')) {
+                $this->ensureEnoughStorage($request->file('cover_image')->getSize());
+                $path = $this->uploadFile($request->file('cover_image'), 'covers');
+                $validated['cover_image_path'] = $path;
+                $newPaths[] = $path;
+
+                if ($article->cover_image_path) {
+                    $oldPaths[] = $article->cover_image_path;
+                }
+            }
+
+            $article->update($validated);
+        } catch (\RuntimeException $e) {
+            foreach ($newPaths as $p) {
+                $this->deleteFile($p);
+            }
+
+            return response()->json(['message' => $e->getMessage()], 507);
+        } catch (\Throwable $e) {
+            foreach ($newPaths as $p) {
+                $this->deleteFile($p);
+            }
+
+            throw $e;
+        }
+
+        foreach ($oldPaths as $p) {
+            $this->deleteCoverFile($p);
+        }
+
         $article->load(['author', 'type']);
 
         return $this->successResponse(new ArticleResource($article), 'Article updated successfully');
@@ -155,12 +204,22 @@ class ArticleController extends Controller
 
         // Delete cover image from storage
         if ($article->cover_image_path) {
-            Storage::disk('public')->delete($article->cover_image_path);
+            $this->deleteCoverFile($article->cover_image_path);
         }
 
         $article->forceDelete();
 
         return $this->successResponse(null, 'Article permanently deleted');
+    }
+
+    /**
+     * Delete cover image from public_direct (and legacy public disk if present).
+     */
+    protected function deleteCoverFile(string $path): void
+    {
+        if (!$this->deleteFile($path) && Storage::disk('public')->exists($path)) {
+            Storage::disk('public')->delete($path);
+        }
     }
 
     public function archived()
